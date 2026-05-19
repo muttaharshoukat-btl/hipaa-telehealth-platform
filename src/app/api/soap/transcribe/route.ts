@@ -106,8 +106,7 @@ Preserve all medical terminology, dosages, and clinical precision exactly as sta
       plan:       parsed.plan       ?? "",
     };
   } catch {
-    // Claude returned non-JSON — fall back to dumping transcript into subjective
-    return { ...empty, subjective: raw };
+    return { subjective: raw, objective: "", assessment: "", plan: "" };
   }
 }
 
