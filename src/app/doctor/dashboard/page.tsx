@@ -469,6 +469,58 @@ function EditableSoapSection({
   );
 }
 
+// ── Audio compression helpers ─────────────────────────────────────────────────
+// Downsample to 8 kHz mono 16-bit WAV — all Whisper needs for speech,
+// and keeps files well under Vercel's 4.5 MB serverless body limit.
+
+const MAX_UPLOAD_BYTES = 4 * 1024 * 1024; // 4 MB safety margin
+
+function writeWAVHeader(view: DataView, numSamples: number, sampleRate: number) {
+  const byteRate  = sampleRate * 2;
+  const dataBytes = numSamples * 2;
+  const writeStr  = (offset: number, s: string) =>
+    Array.from(s).forEach((c, i) => view.setUint8(offset + i, c.charCodeAt(0)));
+  writeStr(0,  "RIFF"); view.setUint32(4,  36 + dataBytes,  true);
+  writeStr(8,  "WAVE"); writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);   // chunk size
+  view.setUint16(20, 1,  true);   // PCM
+  view.setUint16(22, 1,  true);   // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate,   true);
+  view.setUint16(32, 2,  true);   // block align
+  view.setUint16(34, 16, true);   // bits per sample
+  writeStr(36, "data"); view.setUint32(40, dataBytes, true);
+}
+
+async function compressToWAV(file: File): Promise<File> {
+  const SAMPLE_RATE = 8000;
+  const arrayBuffer = await file.arrayBuffer();
+  const audioCtx    = new AudioContext();
+  const decoded     = await audioCtx.decodeAudioData(arrayBuffer);
+  await audioCtx.close();
+
+  const numSamples  = Math.ceil(decoded.duration * SAMPLE_RATE);
+  const offlineCtx  = new OfflineAudioContext(1, numSamples, SAMPLE_RATE);
+  const src         = offlineCtx.createBufferSource();
+  src.buffer        = decoded;
+  src.connect(offlineCtx.destination);
+  src.start();
+  const rendered    = await offlineCtx.startRendering();
+  const samples     = rendered.getChannelData(0);
+
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view   = new DataView(buffer);
+  writeWAVHeader(view, samples.length, SAMPLE_RATE);
+  let offset = 44;
+  for (let i = 0; i < samples.length; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    offset += 2;
+  }
+
+  return new File([buffer], file.name.replace(/\.[^.]+$/, "") + ".wav", { type: "audio/wav" });
+}
+
 // ── SOAP Note panel (editable) ────────────────────────────────────────────────
 
 function SoapNotePanel({ patient }: { patient: ScheduledPatient }) {
@@ -486,6 +538,7 @@ function SoapNotePanel({ patient }: { patient: ScheduledPatient }) {
   const [isSaving,       setIsSaving]       = useState(false);
   const [savedConfirm,   setSavedConfirm]   = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
+  const [transcribeStatus, setTranscribeStatus] = useState<string>("");
   const [uploadFileName, setUploadFileName] = useState<string | null>(null);
   const [listeningField, setListeningField] = useState<SoapFieldKey | null>(null);
   // Live interim transcript shown as the doctor speaks (not yet a final phrase)
@@ -631,8 +684,23 @@ function SoapNotePanel({ patient }: { patient: ScheduledPatient }) {
     setIsTranscribing(true);
 
     try {
+      let uploadFile = file;
+
+      // Compress if over limit — downsample to 8 kHz mono WAV
+      if (file.size > MAX_UPLOAD_BYTES) {
+        setTranscribeStatus("Compressing…");
+        uploadFile = await compressToWAV(file);
+      }
+
+      // If still too large after compression (very long recording), bail early
+      if (uploadFile.size > MAX_UPLOAD_BYTES) {
+        setTranscribeStatus("Recording too long — try a shorter clip or use the mic button.");
+        return;
+      }
+
+      setTranscribeStatus("Transcribing…");
       const form = new FormData();
-      form.append("file", file);
+      form.append("file", uploadFile);
       form.append("session_id", patient.id);
 
       const res = await fetch("/api/soap/transcribe", {
@@ -655,11 +723,12 @@ function SoapNotePanel({ patient }: { patient: ScheduledPatient }) {
         return next;
       });
       setIsDirty(true);
+      setTranscribeStatus("");
     } catch (err) {
       console.error("[AudioUpload]", err);
+      setTranscribeStatus("Upload failed — please try again.");
     } finally {
       setIsTranscribing(false);
-      // Reset so the same file can be re-selected if needed
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
   }
@@ -826,7 +895,7 @@ function SoapNotePanel({ patient }: { patient: ScheduledPatient }) {
                   {isTranscribing ? (
                     <>
                       <SpinnerIcon />
-                      Transcribing audio…
+                      {transcribeStatus || "Processing…"}
                     </>
                   ) : (
                     <>
@@ -836,7 +905,12 @@ function SoapNotePanel({ patient }: { patient: ScheduledPatient }) {
                   )}
                 </button>
 
-                {uploadFileName && !isTranscribing && (
+                {transcribeStatus && !isTranscribing && (
+                  <p className="text-[10px] text-amber-600 truncate max-w-[220px]">
+                    {transcribeStatus}
+                  </p>
+                )}
+                {uploadFileName && !isTranscribing && !transcribeStatus && (
                   <p
                     className="text-[10px] text-gray-400 truncate max-w-[200px]"
                     title={uploadFileName}
@@ -850,7 +924,7 @@ function SoapNotePanel({ patient }: { patient: ScheduledPatient }) {
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".mp3,.wav,.m4a,.webm"
+                accept=".mp3,.wav,.m4a,.webm,.mp4,.ogg,.flac"
                 onChange={handleAudioUpload}
                 className="sr-only"
                 aria-label="Select audio file"
