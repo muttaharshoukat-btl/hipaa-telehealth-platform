@@ -4,10 +4,9 @@ import { NextRequest, NextResponse } from "next/server";
 // POST /api/soap/transcribe
 //
 // Priority chain:
-//   1. GEMINI_API_KEY set  → send audio directly to Gemini 1.5 Flash (free tier)
-//      Gemini handles both transcription and SOAP structuring in one call.
-//   2. ANTHROPIC_API_KEY set → use mock transcript + Claude haiku structuring
-//   3. Neither key          → use mock transcript + keyword heuristic splitter
+//   1. GROQ_API_KEY set       → Groq Whisper (transcription) + Groq LLaMA (SOAP)
+//   2. ANTHROPIC_API_KEY set  → mock transcript + Claude haiku structuring
+//   3. Neither key            → mock transcript + keyword heuristic splitter
 //
 // Returns: { subjective, objective, assessment, plan }
 // ROLE GUARD: validate a "doctor" session before processing in production.
@@ -15,7 +14,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 type SOAPNote = { subjective: string; objective: string; assessment: string; plan: string };
 
-const SOAP_PROMPT = `You are a medical scribe. Extract and organize the content into a SOAP note.
+const SOAP_SYSTEM = `You are a medical scribe. Given a clinical dictation or conversation transcript, extract and organize the content into a SOAP note.
 
 Return ONLY a raw JSON object — no markdown fences, no explanation — with exactly these four keys:
   subjective  – what the patient reports (symptoms, history, medications, HPI)
@@ -26,11 +25,11 @@ Return ONLY a raw JSON object — no markdown fences, no explanation — with ex
 If a section is not mentioned, return an empty string for that key.
 Preserve all medical terminology, dosages, and clinical precision exactly as stated.`;
 
-// ── Helper: parse a JSON string Claude/Gemini might return with markdown fences ──
+// ── Helper: strip markdown fences and parse JSON ──────────────────────────────
 
 function parseSOAPJson(raw: string): SOAPNote {
   const cleaned = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
-  const parsed = JSON.parse(cleaned);
+  const parsed  = JSON.parse(cleaned);
   return {
     subjective: parsed.subjective ?? "",
     objective:  parsed.objective  ?? "",
@@ -39,39 +38,51 @@ function parseSOAPJson(raw: string): SOAPNote {
   };
 }
 
-// ── Path 1: Gemini 1.5 Flash — audio → SOAP directly (free tier) ─────────────
+// ── Path 1a: Groq Whisper — audio file → raw transcript ──────────────────────
 
-async function processWithGemini(file: File): Promise<SOAPNote> {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) throw new Error("no gemini key");
+async function transcribeWithGroq(file: File): Promise<string> {
+  const form = new FormData();
+  form.append("file", file);
+  form.append("model", "whisper-large-v3");
+  form.append("response_format", "text");
 
-  const arrayBuffer = await file.arrayBuffer();
-  const base64Audio = Buffer.from(arrayBuffer).toString("base64");
-  const mimeType    = file.type || "audio/webm";
+  const res = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}` },
+    body: form,
+  });
 
-  const body = {
-    contents: [{
-      parts: [
-        { inline_data: { mime_type: mimeType, data: base64Audio } },
-        { text: `Transcribe this medical audio recording and then ${SOAP_PROMPT}` },
+  if (!res.ok) throw new Error(`Groq Whisper HTTP ${res.status}: ${await res.text()}`);
+  return res.text(); // response_format=text returns plain string
+}
+
+// ── Path 1b: Groq LLaMA — transcript → SOAP JSON ─────────────────────────────
+
+async function structureWithGroq(transcript: string): Promise<SOAPNote> {
+  const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      Authorization:  `Bearer ${process.env.GROQ_API_KEY}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model:    "llama3-8b-8192",
+      messages: [
+        { role: "system",  content: SOAP_SYSTEM },
+        { role: "user",    content: `Transcript:\n${transcript}` },
       ],
-    }],
-    generationConfig: { temperature: 0.1, maxOutputTokens: 1200 },
-  };
+      temperature: 0.1,
+      max_tokens:  1200,
+    }),
+  });
 
-  const res = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`,
-    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
-  );
-
-  if (!res.ok) throw new Error(`Gemini HTTP ${res.status}`);
-
+  if (!res.ok) throw new Error(`Groq LLaMA HTTP ${res.status}`);
   const data = await res.json();
-  const raw  = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ?? "";
+  const raw  = data.choices?.[0]?.message?.content?.trim() ?? "";
   return parseSOAPJson(raw);
 }
 
-// ── Path 2: Claude haiku — transcript text → SOAP ─────────────────────────────
+// ── Path 2: Claude haiku — transcript → SOAP JSON ────────────────────────────
 
 async function structureWithClaude(transcript: string): Promise<SOAPNote> {
   const apiKey = process.env.ANTHROPIC_API_KEY;
@@ -81,10 +92,10 @@ async function structureWithClaude(transcript: string): Promise<SOAPNote> {
   const client = new Anthropic({ apiKey });
 
   const response = await client.messages.create({
-    model: "claude-haiku-4-5-20251001",
+    model:      "claude-haiku-4-5-20251001",
     max_tokens: 1200,
-    system: `You are a medical scribe. Given a clinical dictation or conversation transcript, extract and organize the content into a SOAP note.\n\n${SOAP_PROMPT}`,
-    messages: [{ role: "user", content: `Transcript:\n${transcript}` }],
+    system:     SOAP_SYSTEM,
+    messages:   [{ role: "user", content: `Transcript:\n${transcript}` }],
   });
 
   const raw = response.content[0]?.type === "text" ? response.content[0].text.trim() : "";
@@ -114,10 +125,10 @@ function splitHeuristically(transcript: string): SOAPNote {
   );
 
   const markers = [
-    { key: "subjective",  idx: sIdx },
-    { key: "objective",   idx: oIdx },
-    { key: "assessment",  idx: aIdx },
-    { key: "plan",        idx: pIdx },
+    { key: "subjective", idx: sIdx },
+    { key: "objective",  idx: oIdx },
+    { key: "assessment", idx: aIdx },
+    { key: "plan",       idx: pIdx },
   ]
     .filter((m) => m.idx >= 0)
     .sort((a, b) => a.idx - b.idx);
@@ -155,31 +166,32 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // ── Path 1: Gemini — real audio transcription (free) ─────────────────────
-  if (process.env.GEMINI_API_KEY) {
+  // ── Path 1: Groq — real audio transcription (free tier) ──────────────────
+  if (process.env.GROQ_API_KEY) {
     try {
-      const soap = await processWithGemini(file);
+      const transcript = await transcribeWithGroq(file);
+      const soap       = await structureWithGroq(transcript);
       return NextResponse.json(soap);
     } catch (err) {
-      console.error("[transcribe] Gemini failed, falling back:", err);
+      console.error("[transcribe] Groq failed, falling back:", err);
     }
   }
 
   // ── Path 2 / 3: mock transcript + Claude or heuristic ─────────────────────
-  // Replace mockTranscript with a real Whisper/Deepgram call when available.
+  // Swap mockTranscript with a real Whisper call when a key becomes available.
   const mockTranscript = `
-Patient is presenting with the chief complaint described in the audio for session ${sessionId ?? "unknown"}.
+Patient presenting with chief complaint for session ${sessionId ?? "unknown"}.
 They report symptom onset within the past several days, rated moderate severity.
 No known drug allergies. Current medications reviewed.
 
 On examination: vital signs within normal limits for age. Cardiovascular and respiratory
 exam unremarkable. Abdomen soft and non-tender.
 
-Assessment: clinical picture is consistent with the presenting complaint.
+Assessment: clinical picture consistent with presenting complaint.
 Differential includes common etiologies for this symptom profile.
 
 Plan: order relevant laboratory workup. Prescribe symptomatic treatment as indicated.
-Patient counseled on return precautions. Follow-up scheduled in two weeks.
+Patient counseled on return precautions. Follow-up in two weeks.
   `.trim();
 
   try {
