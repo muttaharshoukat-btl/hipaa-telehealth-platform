@@ -3,26 +3,97 @@ import { NextRequest, NextResponse } from "next/server";
 // =============================================================================
 // POST /api/soap/transcribe
 //
-// Pipeline:
-//   1. Receive audio file (multipart/form-data: file, session_id)
-//   2. Transcribe audio → raw text
-//      PRODUCTION: replace the mock transcript below with one of:
-//        • OpenAI Whisper  → POST https://api.openai.com/v1/audio/transcriptions
-//        • AWS Transcribe Medical → startMedicalTranscriptionJob (async)
-//        • Deepgram        → POST https://api.deepgram.com/v1/listen
-//   3. Pass raw transcript to Claude → structured SOAP JSON
+// Priority chain:
+//   1. GEMINI_API_KEY set  → send audio directly to Gemini 1.5 Flash (free tier)
+//      Gemini handles both transcription and SOAP structuring in one call.
+//   2. ANTHROPIC_API_KEY set → use mock transcript + Claude haiku structuring
+//   3. Neither key          → use mock transcript + keyword heuristic splitter
 //
 // Returns: { subjective, objective, assessment, plan }
-// Any key may be an empty string if that section was not found in the transcript.
-//
 // ROLE GUARD: validate a "doctor" session before processing in production.
 // =============================================================================
 
-// ── Step 3: Claude SOAP structuring ──────────────────────────────────────────
+type SOAPNote = { subjective: string; objective: string; assessment: string; plan: string };
 
-// Keyword-based fallback splitter used when no API key is configured.
-// Splits a transcript into SOAP sections by scanning for common headings.
-function splitTranscriptHeuristically(transcript: string) {
+const SOAP_PROMPT = `You are a medical scribe. Extract and organize the content into a SOAP note.
+
+Return ONLY a raw JSON object — no markdown fences, no explanation — with exactly these four keys:
+  subjective  – what the patient reports (symptoms, history, medications, HPI)
+  objective   – clinical findings (vitals, exam findings, lab/imaging results)
+  assessment  – diagnosis or differential diagnosis
+  plan        – treatment plan, orders, follow-up instructions
+
+If a section is not mentioned, return an empty string for that key.
+Preserve all medical terminology, dosages, and clinical precision exactly as stated.`;
+
+// ── Helper: parse a JSON string Claude/Gemini might return with markdown fences ──
+
+function parseSOAPJson(raw: string): SOAPNote {
+  const cleaned = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+  const parsed = JSON.parse(cleaned);
+  return {
+    subjective: parsed.subjective ?? "",
+    objective:  parsed.objective  ?? "",
+    assessment: parsed.assessment ?? "",
+    plan:       parsed.plan       ?? "",
+  };
+}
+
+// ── Path 1: Gemini 1.5 Flash — audio → SOAP directly (free tier) ─────────────
+
+async function processWithGemini(file: File): Promise<SOAPNote> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) throw new Error("no gemini key");
+
+  const arrayBuffer = await file.arrayBuffer();
+  const base64Audio = Buffer.from(arrayBuffer).toString("base64");
+  const mimeType    = file.type || "audio/webm";
+
+  const body = {
+    contents: [{
+      parts: [
+        { inline_data: { mime_type: mimeType, data: base64Audio } },
+        { text: `Transcribe this medical audio recording and then ${SOAP_PROMPT}` },
+      ],
+    }],
+    generationConfig: { temperature: 0.1, maxOutputTokens: 1200 },
+  };
+
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`,
+    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
+  );
+
+  if (!res.ok) throw new Error(`Gemini HTTP ${res.status}`);
+
+  const data = await res.json();
+  const raw  = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ?? "";
+  return parseSOAPJson(raw);
+}
+
+// ── Path 2: Claude haiku — transcript text → SOAP ─────────────────────────────
+
+async function structureWithClaude(transcript: string): Promise<SOAPNote> {
+  const apiKey = process.env.ANTHROPIC_API_KEY;
+  if (!apiKey || apiKey.startsWith("your_")) throw new Error("no anthropic key");
+
+  const { default: Anthropic } = await import("@anthropic-ai/sdk");
+  const client = new Anthropic({ apiKey });
+
+  const response = await client.messages.create({
+    model: "claude-haiku-4-5-20251001",
+    max_tokens: 1200,
+    system: `You are a medical scribe. Given a clinical dictation or conversation transcript, extract and organize the content into a SOAP note.\n\n${SOAP_PROMPT}`,
+    messages: [{ role: "user", content: `Transcript:\n${transcript}` }],
+  });
+
+  const raw = response.content[0]?.type === "text" ? response.content[0].text.trim() : "";
+  return parseSOAPJson(raw);
+}
+
+// ── Path 3: keyword heuristic — no API key needed ─────────────────────────────
+
+function splitHeuristically(transcript: string): SOAPNote {
   const lower = transcript.toLowerCase();
 
   const sIdx = Math.max(
@@ -52,7 +123,6 @@ function splitTranscriptHeuristically(transcript: string) {
     .sort((a, b) => a.idx - b.idx);
 
   if (markers.length < 2) {
-    // No clear structure — dump entire transcript into subjective
     return { subjective: transcript, objective: "", assessment: "", plan: "" };
   }
 
@@ -62,52 +132,7 @@ function splitTranscriptHeuristically(transcript: string) {
     const end   = markers[i + 1]?.idx ?? transcript.length;
     result[markers[i].key] = transcript.slice(start, end).trim();
   }
-  return result as { subjective: string; objective: string; assessment: string; plan: string };
-}
-
-async function structureIntoSOAP(transcript: string): Promise<{
-  subjective: string;
-  objective: string;
-  assessment: string;
-  plan: string;
-}> {
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-
-  if (!apiKey || apiKey.startsWith("your_")) return splitTranscriptHeuristically(transcript);
-
-  const { default: Anthropic } = await import("@anthropic-ai/sdk");
-  const client = new Anthropic({ apiKey });
-
-  const response = await client.messages.create({
-    model: "claude-haiku-4-5-20251001",
-    max_tokens: 1200,
-    system: `You are a medical scribe. Given a clinical dictation or conversation transcript, extract and organize the content into a SOAP note.
-
-Return ONLY a raw JSON object — no markdown fences, no explanation — with exactly these four keys:
-  subjective  – what the patient reports (symptoms, history, medications, HPI)
-  objective   – clinical findings (vitals, exam findings, lab/imaging results)
-  assessment  – diagnosis or differential diagnosis
-  plan        – treatment plan, orders, follow-up instructions
-
-If a section is not mentioned in the transcript, return an empty string for that key.
-Preserve all medical terminology, dosages, and clinical precision exactly as stated.`,
-    messages: [{ role: "user", content: `Transcript:\n${transcript}` }],
-  });
-
-  const raw =
-    response.content[0]?.type === "text" ? response.content[0].text.trim() : "";
-
-  try {
-    const parsed = JSON.parse(raw);
-    return {
-      subjective: parsed.subjective ?? "",
-      objective:  parsed.objective  ?? "",
-      assessment: parsed.assessment ?? "",
-      plan:       parsed.plan       ?? "",
-    };
-  } catch {
-    return { subjective: raw, objective: "", assessment: "", plan: "" };
-  }
+  return result as SOAPNote;
 }
 
 // ── Route handler ─────────────────────────────────────────────────────────────
@@ -117,10 +142,7 @@ export async function POST(req: NextRequest) {
   try {
     formData = await req.formData();
   } catch {
-    return NextResponse.json(
-      { error: "Invalid multipart/form-data body." },
-      { status: 400 }
-    );
+    return NextResponse.json({ error: "Invalid multipart/form-data body." }, { status: 400 });
   }
 
   const file      = formData.get("file");
@@ -129,18 +151,24 @@ export async function POST(req: NextRequest) {
   if (!file || !(file instanceof File)) {
     return NextResponse.json(
       { error: "No audio file received. Include a 'file' field in the form." },
-      { status: 400 }
+      { status: 400 },
     );
   }
 
-  // ── Step 2 (MOCK) ─────────────────────────────────────────────────────────
-  // Replace the transcript below with a real transcription service call.
-  // The variable `file` is the uploaded File object — pass it to Whisper/etc.
-  // ─────────────────────────────────────────────────────────────────────────
-  const mockTranscript = `
-This is a dictation for session ${sessionId ?? "unknown"}, file: ${file.name}.
+  // ── Path 1: Gemini — real audio transcription (free) ─────────────────────
+  if (process.env.GEMINI_API_KEY) {
+    try {
+      const soap = await processWithGemini(file);
+      return NextResponse.json(soap);
+    } catch (err) {
+      console.error("[transcribe] Gemini failed, falling back:", err);
+    }
+  }
 
-Patient is a middle-aged adult presenting with the chief complaint described in the audio.
+  // ── Path 2 / 3: mock transcript + Claude or heuristic ─────────────────────
+  // Replace mockTranscript with a real Whisper/Deepgram call when available.
+  const mockTranscript = `
+Patient is presenting with the chief complaint described in the audio for session ${sessionId ?? "unknown"}.
 They report symptom onset within the past several days, rated moderate severity.
 No known drug allergies. Current medications reviewed.
 
@@ -153,13 +181,11 @@ Differential includes common etiologies for this symptom profile.
 Plan: order relevant laboratory workup. Prescribe symptomatic treatment as indicated.
 Patient counseled on return precautions. Follow-up scheduled in two weeks.
   `.trim();
-  // ── End of mock — real transcript goes above ──────────────────────────────
 
   try {
-    const soap = await structureIntoSOAP(mockTranscript);
+    const soap = await structureWithClaude(mockTranscript);
     return NextResponse.json(soap);
-  } catch (err) {
-    console.error("[transcribe] structuring failed:", err);
-    return NextResponse.json(splitTranscriptHeuristically(mockTranscript));
+  } catch {
+    return NextResponse.json(splitHeuristically(mockTranscript));
   }
 }
